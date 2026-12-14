@@ -70,9 +70,10 @@ The adapter runs the order-stream (`TradingStream`) connection loop itself:
   client logs one `Order stream degraded` error and sets `is_connected` to
   `False`. With the defaults that is 7.5 to 15 seconds of backoff plus the
   time the five attempts themselves take: almost none when the venue refuses
-  connections, up to 23 seconds each when it does not answer the handshake.
-  (A venue which completes the handshake and then goes silent is much
-  slower to show up, see below.) The stream keeps retrying; the first
+  connections, about 10 seconds each when it does not answer the connection
+  at all, up to 23 when it accepts the connection but never authenticates.
+  (A venue which authenticates and then goes silent is much slower to show
+  up, see below.) The stream keeps retrying; the first
   session which proves itself sets `is_connected` back to `True` and logs
   `Order stream restored`. The error is logged once per outage, however many
   attempts the outage takes.

@@ -194,7 +194,8 @@ async def test_venue_which_accepts_and_drops_flips_the_client_once():
 
     assert flips == [False]  # one transition, not one per attempt
     assert client.is_connected is False
-    # ...and one error line for the whole outage: the line alerting matches.
+    # ...and one line for the whole outage, the one alerting matches, sent
+    # to the logger as an error (the recorder sees the request, not the sink).
     assert client.health_lines == [
         (
             "ERROR",

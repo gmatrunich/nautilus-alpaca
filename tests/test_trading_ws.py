@@ -58,8 +58,11 @@ def failures_reason(failures: int) -> str:
     return f"{failures} consecutive connection failures"
 
 
-async def test_suite_runs_on_the_loop_it_claims(request):
+async def test_suite_runs_on_the_loop_it_claims(request, event_loop_policy):
     # tests/conftest.py parametrises the loop; make sure that still takes.
+    # Asking for the fixture keeps this test parametrised even if
+    # pytest-asyncio stops consuming it, which is when it has to fail.
+    assert request.node.name.endswith(("[asyncio]", "[uvloop]")), request.node.name
     loop_type = type(asyncio.get_running_loop())
     uses_uvloop = loop_type.__module__.startswith("uvloop")
     assert uses_uvloop == ("uvloop" in request.node.name), loop_type
