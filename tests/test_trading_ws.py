@@ -11,13 +11,14 @@ from alpaca.trading.models import TradeUpdate
 
 from nautilus_alpaca.websocket import trading as trading_module
 from nautilus_alpaca.websocket.trading import AlpacaTradingWebSocket
-from tests.stream_fakes import FakeSocket
-from tests.stream_fakes import FakeStream
-from tests.stream_fakes import FakeVenue
-from tests.stream_fakes import MuteVenue
-from tests.stream_fakes import trade_update_message
-from tests.stream_fakes import wait_until
-
+from tests.stream_fakes import (
+    FakeSocket,
+    FakeStream,
+    FakeVenue,
+    MuteVenue,
+    trade_update_message,
+    wait_until,
+)
 
 LOGGER = "nautilus_alpaca.websocket.trading"
 
@@ -960,7 +961,7 @@ async def venue():
     await fake.stop()
 
 
-async def test_real_stream_resumes_updates_after_venue_outage(venue):
+async def test_real_stream_resumes_updates_after_venue_outage(venue, caplog):
     ws = AlpacaTradingWebSocket(
         "key",
         "secret",
@@ -993,6 +994,15 @@ async def test_real_stream_resumes_updates_after_venue_outage(venue):
         await venue.start()  # venue is back on the same port
         await wait_until(lambda: ws.is_connected and venue.connections)
         assert events == ["degraded"]  # a handshake alone proves nothing yet
+
+        # A trade_updates envelope that alpaca-py cannot parse must not
+        # clear the outage or reset the retry count.
+        failures = ws._failures
+        await venue.connections[0].send('{"stream": "trade_updates", "data": {}}')
+        await wait_until(lambda: "error handling trading stream message" in caplog.text)
+        assert ws.is_degraded and ws._failures == failures
+        assert events == ["degraded"]
+        assert len(received) == 1
 
         await venue.send_trade_update("O-2")
         await wait_until(lambda: len(received) == 2)

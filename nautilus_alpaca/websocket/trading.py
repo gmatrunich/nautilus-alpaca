@@ -23,13 +23,11 @@ import contextlib
 import json
 import logging
 import random
-from collections.abc import Awaitable
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from alpaca.trading.models import TradeUpdate
 from alpaca.trading.stream import TradingStream
-
 
 log = logging.getLogger(__name__)
 
@@ -243,7 +241,7 @@ class AlpacaTradingWebSocket:
                     )
                 except _StopRequested:
                     return
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     error: BaseException = exc
                 else:
                     self._connected = True
@@ -300,21 +298,23 @@ class AlpacaTradingWebSocket:
                 raw = await self._race_stop(ws.recv(), stop_waiter)
             except _StopRequested:
                 return None
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 # Anything recv() raises means the connection is gone.
                 return exc
             try:
                 msg = json.loads(raw)
+                # Only a successfully dispatched update proves recovery.
+                # The SDK may reject a malformed trade_updates payload.
+                await self._stream._dispatch(msg)
                 if msg.get("stream") == "trade_updates":
                     self._mark_proven()
-                await self._stream._dispatch(msg)
             except asyncio.CancelledError:
                 if _cancel_requested():
                     raise
                 # Raised from inside the handler (an awaited future someone
                 # else cancelled), not a request to end this loop.
                 log.exception("trading stream handler was cancelled from inside")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 # A message we could not parse or a handler which raised says
                 # nothing about the connection: report it and keep the socket.
                 log.exception("error handling trading stream message")
@@ -432,7 +432,7 @@ class AlpacaTradingWebSocket:
             return
         try:
             callback(arg)
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("trading stream state callback raised")
 
     def _on_loop_done(self, task: asyncio.Task) -> None:

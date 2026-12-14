@@ -9,7 +9,6 @@ import asyncio
 
 import pytest
 
-
 try:
     import uvloop
 except ImportError:  # pragma: no cover - uvloop ships with nautilus_trader off Windows

@@ -4,9 +4,9 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from alpaca.trading.models import TradeUpdate
 from nautilus_trader.cache.cache import Cache
-from nautilus_trader.common.component import LiveClock
-from nautilus_trader.common.component import MessageBus
+from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.model.identifiers import TraderId
 
 from nautilus_alpaca.config import AlpacaExecClientConfig
@@ -14,9 +14,7 @@ from nautilus_alpaca.execution import AlpacaExecutionClient
 from nautilus_alpaca.factories import AlpacaLiveExecClientFactory
 from nautilus_alpaca.providers import AlpacaInstrumentProvider
 from nautilus_alpaca.websocket.trading import AlpacaTradingWebSocket
-from tests.stream_fakes import FakeSocket
-from tests.stream_fakes import FakeStream
-from tests.stream_fakes import wait_until
+from tests.stream_fakes import FakeSocket, FakeStream, trade_update_message, wait_until
 
 
 class StubHttpClient:
@@ -173,13 +171,18 @@ async def test_reconnect_after_disconnect_restores_stream(gate):
 
 
 async def test_venue_which_accepts_and_drops_flips_the_client_once():
+    class ParsedStream(FakeStream):
+        async def _dispatch(self, msg: dict) -> None:
+            if msg.get("stream") == "trade_updates":
+                await self.handler(TradeUpdate(**msg["data"]))
+
     def dropped_at_once() -> FakeSocket:
         socket = FakeSocket()
         socket.push(ConnectionResetError("connection reset by peer"))
         return socket
 
     held = FakeSocket()
-    stream = FakeStream(outcomes=[FakeSocket()] + [dropped_at_once] * 8 + [held])
+    stream = ParsedStream(outcomes=[FakeSocket()] + [dropped_at_once] * 8 + [held])
     client = make_client(stream, degraded_after_failures=3, stable_after_secs=30.0)
     flips: list[bool] = []
     original = client._set_connected
@@ -204,7 +207,7 @@ async def test_venue_which_accepts_and_drops_flips_the_client_once():
         ),
     ]
 
-    stream.sockets[-1].push(trade_update_message_for_client())
+    stream.sockets[-1].push(trade_update_message())
     await wait_until(lambda: client.is_connected)
     assert flips == [False, True]
     assert client.health_lines[1:] == [
@@ -213,11 +216,6 @@ async def test_venue_which_accepts_and_drops_flips_the_client_once():
 
     client.disconnect()
     await wait_until(lambda: client._ws._task is None)
-
-
-def trade_update_message_for_client() -> str:
-    # Not a parseable order: the client only needs to see a trade_updates frame.
-    return '{"stream": "trade_updates", "data": {}}'
 
 
 def test_factory_passes_the_reconnect_settings():
