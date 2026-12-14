@@ -43,7 +43,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.23",
+    "pytest-asyncio>=0.24",
+    # tests/stream_fakes.py serves a local venue with websockets.asyncio.
+    "websockets>=13",
     "ruff>=0.6",
     "mypy>=1.10",
 ]
@@ -65,4 +67,11 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    # tests/conftest.py runs every test on asyncio and on uvloop through the
+    # event_loop_policy fixture. Newer pytest-asyncio wants a hook instead,
+    # which the oldest supported release (0.24) does not have.
+    "ignore:Overriding the \"event_loop_policy\" fixture is deprecated:pytest.PytestDeprecationWarning",
+]
 testpaths = ["tests"]

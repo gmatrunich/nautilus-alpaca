@@ -145,13 +145,31 @@ class AlpacaExecutionClient(LiveExecutionClient):
         self._ws = trading_ws
         self._config = config
         self._account_refresh_task: asyncio.Task | None = None
+        # Order-stream health. ``_order_stream_flagged`` is True while this
+        # client reports itself disconnected because of the stream (and only
+        # then is the flag ours to restore).
+        self._order_stream_degraded = False
+        self._order_stream_flagged = False
+        self._order_stream_grace_until = 0.0
+        self._order_stream_grace_timer: asyncio.TimerHandle | None = None
 
     # ─── Lifecycle ─────────────────────────────────────────────────────────
 
     async def _connect(self) -> None:
         await self._instrument_provider.initialize()
         await self._refresh_account_state()
-        await self._ws.start(self._on_trade_update)
+        await self._ws.start(
+            self._on_trade_update,
+            on_degraded=self._on_order_stream_degraded,
+            on_recovered=self._on_order_stream_recovered,
+        )
+        # Only once start() has succeeded (it raises if the stream is already
+        # running, and that stream's state must then be left alone). Nothing
+        # can have been reported yet: start() only schedules the loop.
+        self._reset_order_stream_health()
+        self._order_stream_grace_until = (
+            self._loop.time() + self._config.trading_ws_startup_grace_secs
+        )
         if self._config.account_refresh_interval_secs > 0.0:
             self._account_refresh_task = asyncio.create_task(
                 self._account_refresh_loop(),
@@ -168,7 +186,69 @@ class AlpacaExecutionClient(LiveExecutionClient):
                 pass
             self._account_refresh_task = None
         await self._ws.stop()
+        self._reset_order_stream_health()
         self._log.info("AlpacaExecutionClient disconnected")
+
+    # ─── Order-stream health ───────────────────────────────────────────────
+
+    def _on_order_stream_degraded(self, reason: str) -> None:
+        """The order stream is down and has stayed down (once per outage).
+
+        Order updates are not arriving, so stop claiming to be connected.
+        REST order routing is untouched; the stream keeps retrying with
+        backoff and ``_on_order_stream_recovered`` restores the flag.
+
+        During the start-up grace period the flag is left alone until the
+        period ends: a node waits for every client to report connected at
+        the same moment before it starts its trader, and gives up for good
+        when that wait times out. A stream which is down while the node
+        boots must not turn into a node which never trades.
+        """
+        self._log_order_stream(
+            f"Order stream degraded: {reason}; trade updates are not arriving",
+            error=True,
+        )
+        self._order_stream_degraded = True
+        remaining = self._order_stream_grace_until - self._loop.time()
+        if remaining > 0.0:
+            self._order_stream_grace_timer = self._loop.call_later(
+                remaining,
+                self._flag_order_stream_degraded,
+            )
+        else:
+            self._flag_order_stream_degraded()
+
+    def _flag_order_stream_degraded(self) -> None:
+        self._order_stream_grace_timer = None
+        if self._order_stream_degraded and self.is_connected:
+            self._order_stream_flagged = True
+            self._set_connected(False)
+
+    def _on_order_stream_recovered(self, failures: int) -> None:
+        """A session proved itself after ``failures`` failed attempts."""
+        self._log_order_stream(f"Order stream restored after {failures} failed attempt(s)")
+        flagged = self._order_stream_flagged
+        self._reset_order_stream_health()
+        if flagged:
+            self._set_connected(True)
+
+    def _log_order_stream(self, message: str, error: bool = False) -> None:
+        """The one exit for order-stream health lines.
+
+        ``Order stream degraded`` is what alerting is meant to match, so the
+        wording is part of the interface.
+        """
+        if error:
+            self._log.error(message)
+        else:
+            self._log.info(message)
+
+    def _reset_order_stream_health(self) -> None:
+        if self._order_stream_grace_timer is not None:
+            self._order_stream_grace_timer.cancel()
+            self._order_stream_grace_timer = None
+        self._order_stream_degraded = False
+        self._order_stream_flagged = False
 
     # ─── Order management ──────────────────────────────────────────────────
 

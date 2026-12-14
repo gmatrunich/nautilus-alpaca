@@ -146,6 +146,9 @@ class AlpacaLiveExecClientFactory(LiveExecClientFactory):
             api_secret=credentials.api_secret,
             paper=credentials.paper,
             url_override=config.trading_ws_url_override,
+            reconnect_delay_initial_secs=config.trading_ws_reconnect_delay_initial_secs,
+            reconnect_delay_max_secs=config.trading_ws_reconnect_delay_max_secs,
+            degraded_after_failures=config.trading_ws_degraded_after_failures,
         )
         return AlpacaExecutionClient(
             loop=loop,

@@ -110,6 +110,21 @@ class AlpacaExecClientConfig(LiveExecClientConfig):
         Periodic REST refresh cadence for cash/equity AccountState. Disabled by
         default so existing adapter consumers do not change behavior. This
         captures fees, dividends and transfers which do not arrive as fills.
+    trading_ws_reconnect_delay_initial_secs : float, default 1.0
+        Order-stream reconnect backoff after the first consecutive failure.
+        The delay doubles with every further failure (with jitter).
+    trading_ws_reconnect_delay_max_secs : float, default 30.0
+        Cap for the order-stream reconnect backoff.
+    trading_ws_degraded_after_failures : int, default 5
+        Consecutive order-stream failures after which the client reports
+        itself disconnected (``is_connected`` False) until a session delivers
+        a trade update, or stays open for 30 seconds and answers a ping.
+    trading_ws_startup_grace_secs : float, default 90.0
+        For this long after ``connect()`` a degraded order stream is logged
+        but does not yet set ``is_connected`` to False, so it cannot fail the
+        node's start-up wait for connected clients. Keep it at or above the
+        node's ``timeout_connection`` (60 seconds by default). Zero (or less)
+        flags degradation at once.
     """
 
     api_key: str | None = None
@@ -120,3 +135,8 @@ class AlpacaExecClientConfig(LiveExecClientConfig):
     trading_ws_url_override: str | None = None
 
     account_refresh_interval_secs: float = 0.0
+
+    trading_ws_reconnect_delay_initial_secs: float = 1.0
+    trading_ws_reconnect_delay_max_secs: float = 30.0
+    trading_ws_degraded_after_failures: int = 5
+    trading_ws_startup_grace_secs: float = 90.0

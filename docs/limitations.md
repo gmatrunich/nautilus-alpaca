@@ -12,6 +12,10 @@
   wired through this adapter.
 - **Aggressor side** on trade ticks is reported as `NO_AGGRESSOR` — Alpaca
   does not publish the maker/taker distinction in the same form.
+- **Market-data streams still use alpaca-py's reconnect loop.** Only the
+  order stream has adapter-owned backoff and degradation reporting (see
+  `docs/configuration.md`); `AlpacaDataWebSocket.is_connected` reports
+  whether the stream task is alive, not whether a session is open.
 
 ## Execution
 
