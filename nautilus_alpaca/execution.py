@@ -187,6 +187,7 @@ class AlpacaExecutionClient(LiveExecutionClient):
         Order updates are not arriving, so stop claiming to be connected.
         REST order routing is untouched; the stream keeps retrying with
         backoff and ``_on_order_stream_recovered`` restores the flag.
+        Called once per outage.
         """
         self._log.error(
             f"Order stream degraded: {failures} consecutive connection failures, "
@@ -197,7 +198,8 @@ class AlpacaExecutionClient(LiveExecutionClient):
             self._set_connected(False)
 
     def _on_order_stream_recovered(self, failures: int) -> None:
-        self._log.info(f"Order stream reconnected after {failures} failed attempt(s)")
+        """A session delivered a trade update or held, after ``failures`` failures."""
+        self._log.info(f"Order stream restored after {failures} failed attempt(s)")
         if self._order_stream_degraded:
             self._order_stream_degraded = False
             self._set_connected(True)

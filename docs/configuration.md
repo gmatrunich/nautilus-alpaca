@@ -42,7 +42,7 @@ Extends `nautilus_trader.live.config.LiveExecClientConfig`.
 | `trading_url_override`                    | `None`  | Override REST trading URL.                                         |
 | `trading_ws_url_override`                 | `None`  | Override `TradingStream` WebSocket URL.                            |
 | `trading_ws_reconnect_delay_initial_secs` | `1.0`   | Order-stream reconnect backoff after the first failure.            |
-| `trading_ws_reconnect_delay_max_secs`     | `60.0`  | Cap for the order-stream reconnect backoff.                        |
+| `trading_ws_reconnect_delay_max_secs`     | `30.0`  | Cap for the order-stream reconnect backoff.                        |
 | `trading_ws_degraded_after_failures`      | `5`     | Consecutive failures after which the client reports disconnected.  |
 
 ### Order-stream reconnects
@@ -55,19 +55,34 @@ The adapter runs the order-stream (`TradingStream`) connection loop itself:
   `trading_ws_reconnect_delay_initial_secs` up to
   `trading_ws_reconnect_delay_max_secs`, with jitter between half and all of
   that value.
-- A session which delivered a trade update, or stayed up for 30 seconds,
-  resets the backoff. A connection the venue accepts and drops straight away
-  does not.
+- One connection attempt is given 20 seconds for the whole handshake
+  (connect, authenticate, listen).
+- A session proves itself by delivering a trade update or by staying open
+  for 30 seconds. That resets the backoff. A connection the venue accepts
+  and drops straight away does not, and counts as one more failure.
 - Each failure logs one `WARNING` line without a traceback, from the
   `nautilus_alpaca.websocket.trading` logger:
   `trading stream websocket error, restarting connection in 4.0s (consecutive failures: 3): OSError: ...`
 - After `trading_ws_degraded_after_failures` failures in a row the execution
-  client logs an error and sets `is_connected` to `False`. The stream keeps
-  retrying; the first successful connection sets it back to `True`. REST
-  order routing is not affected by the flag.
+  client logs one `Order stream degraded` error and sets `is_connected` to
+  `False`. With the defaults that is 7.5 to 15 seconds of backoff plus the time
+  the five attempts themselves take: almost none when the venue refuses
+  connections, up to 20 seconds each when it does not answer. The stream
+  keeps retrying; the first session which proves itself sets `is_connected`
+  back to `True` and logs `Order stream restored`.
+- `is_connected` only reports this state. Nautilus reads it when a node
+  starts and stops; REST order routing does not depend on it. It is `True`
+  from `connect()` on, before the stream has made its first connection.
+- With the default 30 second cap an outage keeps producing 68 to 240
+  `websocket error, restarting` lines an hour, depending on how the venue
+  fails. Lower counts follow from a higher cap, so check any log probe which
+  alerts on the number of those lines before raising it. `Order stream
+  degraded` is the more direct signal.
 
 Trade updates emitted by the venue while the stream was down are not
-replayed; Nautilus's own order reconciliation covers that gap.
+replayed. Nautilus's order reconciliation covers that gap only if the
+execution engine runs it periodically (`open_check_interval_secs`, off by
+default in `LiveExecEngineConfig`).
 
 ## InstrumentProvider filters
 
