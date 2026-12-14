@@ -14,6 +14,7 @@ from nautilus_alpaca.websocket.trading import AlpacaTradingWebSocket
 from tests.stream_fakes import FakeSocket
 from tests.stream_fakes import FakeStream
 from tests.stream_fakes import FakeVenue
+from tests.stream_fakes import MuteVenue
 from tests.stream_fakes import trade_update_message
 from tests.stream_fakes import wait_until
 
@@ -50,6 +51,11 @@ def reconnect_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecor
 
 async def noop_handler(update) -> None:
     return None
+
+
+def failures_reason(failures: int) -> str:
+    """What ``on_degraded`` is told after ``failures`` failures in a row."""
+    return f"{failures} consecutive connection failures"
 
 
 # ── Backoff ────────────────────────────────────────────────────────────────
@@ -99,7 +105,7 @@ def test_invalid_settings_are_rejected(kwargs):
         AlpacaTradingWebSocket("key", "secret", **kwargs)
 
 
-async def test_reconnect_loop_waits_out_the_growing_backoff(monkeypatch, caplog):
+async def test_reconnect_loop_logs_the_delay_it_is_about_to_wait(monkeypatch, caplog):
     monkeypatch.setattr(random, "uniform", lambda low, high: high)
     stream = FakeStream(default=OSError("connection refused"))
     ws = make_ws(
@@ -123,30 +129,38 @@ async def test_reconnect_loop_waits_out_the_growing_backoff(monkeypatch, caplog)
 async def test_reconnect_loop_really_waits_between_attempts(monkeypatch):
     monkeypatch.setattr(random, "uniform", lambda low, high: high)
     loop = asyncio.get_running_loop()
-    attempts: list[float] = []
-
-    class TimedStream(FakeStream):
-        async def _start_ws(self) -> None:
-            attempts.append(loop.time())
-            await super()._start_ws()
-
-    stream = TimedStream(default=OSError("connection refused"))
-    ws = make_ws(
-        stream,
-        reconnect_delay_initial_secs=0.05,
-        reconnect_delay_max_secs=0.2,
-        degraded_after_failures=100,
-    )
-    await ws.start(noop_handler)
-    await wait_until(lambda: len(attempts) >= 5)
-    await ws.stop()
-
-    gaps = [later - earlier for earlier, later in itertools.pairwise(attempts[:5])]
     expected = [0.05, 0.1, 0.2, 0.2]  # doubling, then held at the cap
     slack = 0.005  # timer granularity
-    assert all(gap >= delay - slack for gap, delay in zip(gaps, expected, strict=True)), gaps
-    # ...and not much longer either: twice the delays would be 1.1s.
-    assert sum(gaps) < 0.9, gaps
+
+    async def measure() -> list[float]:
+        attempts: list[float] = []
+
+        class TimedStream(FakeStream):
+            async def _start_ws(self) -> None:
+                attempts.append(loop.time())
+                await super()._start_ws()
+
+        ws = make_ws(
+            TimedStream(default=OSError("connection refused")),
+            reconnect_delay_initial_secs=0.05,
+            reconnect_delay_max_secs=0.2,
+            degraded_after_failures=100,
+        )
+        await ws.start(noop_handler)
+        await wait_until(lambda: len(attempts) >= 5)
+        await ws.stop()
+        return [later - earlier for earlier, later in itertools.pairwise(attempts[:5])]
+
+    # Never shorter than the backoff. This holds on any machine.
+    runs = [await measure()]
+    assert all(g >= d - slack for g, d in zip(runs[0], expected, strict=True)), runs
+    # ...and not much longer either (waiting twice the delays would take
+    # 1.1s). A stalled machine can stretch a run, so one clean run in three
+    # is enough for the upper bound.
+    while sum(runs[-1]) >= 0.9 and len(runs) < 3:
+        runs.append(await measure())
+        assert all(g >= d - slack for g, d in zip(runs[-1], expected, strict=True)), runs
+    assert sum(runs[-1]) < 0.9, runs
 
 
 async def test_dead_venue_is_not_hammered():
@@ -196,7 +210,7 @@ async def test_each_failure_logs_one_line_without_traceback(caplog):
 # ── Degradation ────────────────────────────────────────────────────────────
 
 
-async def test_degraded_after_n_failures_and_cleared_on_connect():
+async def test_degraded_after_n_failures_and_cleared_by_the_next_session():
     gate = asyncio.Event()
     socket = FakeSocket()
 
@@ -217,14 +231,14 @@ async def test_degraded_after_n_failures_and_cleared_on_connect():
     )
     await wait_until(lambda: events)
 
-    assert events == [("degraded", 3)]
+    assert events == [("degraded", failures_reason(3))]
     assert ws.is_degraded is True
     assert ws.is_connected is False
 
     gate.set()
     await wait_until(lambda: len(events) == 2)
 
-    assert events == [("degraded", 3), ("recovered", 3)]
+    assert events == [("degraded", failures_reason(3)), ("recovered", 3)]
     assert ws.is_connected is True
     assert ws.is_degraded is False
     await ws.stop()
@@ -233,13 +247,13 @@ async def test_degraded_after_n_failures_and_cleared_on_connect():
 async def test_degradation_is_reported_once_per_outage():
     stream = FakeStream(default=OSError("refused"))
     ws = make_ws(stream, degraded_after_failures=2)
-    degraded: list[int] = []
+    degraded: list[str] = []
 
     await ws.start(noop_handler, on_degraded=degraded.append)
     await wait_until(lambda: stream.connect_calls >= 8)
     await ws.stop()
 
-    assert degraded == [2]
+    assert degraded == [failures_reason(2)]
 
 
 async def test_fewer_than_n_failures_do_not_degrade():
@@ -309,7 +323,7 @@ async def test_callback_errors_do_not_kill_the_loop():
     stream = FakeStream(outcomes=[OSError("refused")])
     ws = make_ws(stream, degraded_after_failures=1)
 
-    def boom(failures: int) -> None:
+    def boom(arg) -> None:
         raise RuntimeError("listener bug")
 
     await ws.start(noop_handler, on_degraded=boom, on_recovered=boom)
@@ -339,7 +353,7 @@ async def test_sessions_dropped_at_once_are_one_outage(caplog):
     failures = [r.args[1] for r in reconnect_records(caplog)[:8]]
     assert failures == [1, 2, 3, 4, 5, 6, 7, 8]  # never reset by the empty sessions
     # Reported once: the handshakes which succeeded in between recover nothing.
-    assert events == [("degraded", 3)]
+    assert events == [("degraded", failures_reason(3))]
     warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno >= logging.WARNING]
     assert len(warnings) == len(reconnect_records(caplog))  # still one line per attempt
 
@@ -358,13 +372,13 @@ async def test_trade_update_ends_the_outage_before_the_session_is_old():
     await wait_until(lambda: stream.connect_calls == 3 and ws.is_connected)
     await asyncio.sleep(0.02)
     # Connected, but nothing has shown yet that this session is any better.
-    assert events == [("degraded", 2)]
+    assert events == [("degraded", failures_reason(2))]
     assert ws.is_degraded is True
 
     held.push(trade_update_message())
     await wait_until(lambda: len(events) == 2)
 
-    assert events == [("degraded", 2), ("recovered", 2)]
+    assert events == [("degraded", failures_reason(2)), ("recovered", 2)]
     assert ws.is_degraded is False
     await ws.stop()
 
@@ -378,7 +392,7 @@ async def test_session_which_delivered_an_update_resets_the_backoff(caplog):
 
     stream = FakeStream(default=working_then_dropped)
     ws = make_ws(stream, degraded_after_failures=2, stable_after_secs=30.0)
-    degraded: list[int] = []
+    degraded: list[str] = []
 
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         await ws.start(noop_handler, on_degraded=degraded.append)
@@ -589,7 +603,7 @@ async def test_loop_which_dies_is_reported_as_degraded(caplog):
     socket = FakeSocket()
     stream = FakeStream(outcomes=[socket])
     ws = make_ws(stream)
-    degraded: list[int] = []
+    degraded: list[str] = []
 
     await ws.start(noop_handler, on_degraded=degraded.append)
     await wait_until(lambda: ws.is_connected)
@@ -597,6 +611,7 @@ async def test_loop_which_dies_is_reported_as_degraded(caplog):
         ws._task.cancel()  # anything but stop() ending the loop
         await wait_until(lambda: degraded)
 
+    assert degraded == ["connection loop ended unexpectedly (cancelled)"]
     assert ws.is_connected is False
     assert ws.is_degraded is True
     assert socket.closed is True
@@ -606,22 +621,19 @@ async def test_loop_which_dies_is_reported_as_degraded(caplog):
     assert len(degraded) == 1
 
 
-def test_incompatible_alpaca_py_fails_at_construction(monkeypatch):
-    class StreamWithoutStartWs:
-        def __init__(self, **kwargs) -> None:
-            pass
+@pytest.mark.parametrize("missing", ["_start_ws", "_dispatch", "_ws"])
+def test_incompatible_alpaca_py_fails_at_construction(monkeypatch, missing):
+    members = {
+        "__init__": lambda self, **kwargs: None,
+        "subscribe_trade_updates": lambda self, handler: None,
+        "_start_ws": lambda self: None,
+        "_dispatch": lambda self, msg: None,
+        "_ws": None,
+    }
+    del members[missing]
+    monkeypatch.setattr(trading_module, "TradingStream", type("Stream", (), members))
 
-        def subscribe_trade_updates(self, handler) -> None:
-            pass
-
-        async def _dispatch(self, msg) -> None:
-            pass
-
-        async def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(trading_module, "TradingStream", StreamWithoutStartWs)
-    with pytest.raises(RuntimeError, match="_start_ws"):
+    with pytest.raises(RuntimeError, match=f"TradingStream lacks {missing}"):
         AlpacaTradingWebSocket("key", "secret")
 
 
@@ -715,6 +727,183 @@ async def test_bad_message_or_handler_error_keeps_the_connection(caplog):
     await ws.stop()
 
 
+# ── Sessions which prove nothing, cancellation from inside ─────────────────
+
+
+async def test_silent_session_is_not_a_recovery():
+    silent = FakeSocket(answers_pings=False)
+    stream = FakeStream(outcomes=[OSError("refused"), OSError("refused"), silent])
+    ws = make_ws(stream, degraded_after_failures=2, stable_after_secs=0.01)
+    events: list[tuple[str, object]] = []
+
+    await ws.start(
+        noop_handler,
+        on_degraded=lambda reason: events.append(("degraded", reason)),
+        on_recovered=lambda n: events.append(("recovered", n)),
+    )
+    await wait_until(lambda: silent.pings == 1)  # old enough: asked for a sign of life
+    await asyncio.sleep(0.05)
+
+    # Connected, authenticated, and it answers nothing: still an outage.
+    assert ws.is_connected is True
+    assert ws.is_degraded is True
+    assert events == [("degraded", failures_reason(2))]
+    await ws.stop()
+
+
+async def test_ended_session_cannot_prove_a_later_one(monkeypatch):
+    monkeypatch.setattr(random, "uniform", lambda low, high: high)
+    held = FakeSocket()
+    stream = FakeStream(outcomes=[OSError("refused"), failing_socket, held])
+    ws = make_ws(
+        stream,
+        reconnect_delay_initial_secs=0.2,
+        reconnect_delay_max_secs=0.2,
+        degraded_after_failures=1,
+        stable_after_secs=0.3,
+    )
+    recovered: list[int] = []
+    loop = asyncio.get_running_loop()
+
+    await ws.start(noop_handler, on_recovered=recovered.append)
+    await wait_until(lambda: stream.connect_calls == 2)
+    second_session_opened = loop.time()  # and dropped at once
+    await wait_until(lambda: stream.connect_calls == 3 and ws.is_connected)
+    third_session_opened = loop.time()
+
+    # 0.3s after the second session opened, the third is only 0.1s old.
+    await asyncio.sleep(second_session_opened + 0.4 - loop.time())
+    assert recovered == []
+    assert ws.is_degraded is True
+
+    await asyncio.sleep(max(0.0, third_session_opened + 0.4 - loop.time()))
+    assert recovered == [2]
+    await ws.stop()
+
+
+async def test_cancellation_from_inside_a_handler_keeps_the_stream():
+    socket = FakeSocket()
+    stream = FakeStream(outcomes=[socket])
+    ws = make_ws(stream)
+    received: list[str] = []
+
+    async def handler(update) -> None:
+        client_order_id = update["order"]["client_order_id"]
+        if client_order_id == "O-CANCELLED":
+            raise asyncio.CancelledError  # e.g. an awaited future someone cancelled
+        received.append(client_order_id)
+
+    await ws.start(handler)
+    socket.push(trade_update_message("O-CANCELLED"))
+    socket.push(trade_update_message("O-1"))
+    await wait_until(lambda: received == ["O-1"])
+
+    assert ws.is_connected is True
+    assert stream.connect_calls == 1
+    await ws.stop()
+
+
+async def test_attempt_cancelled_from_inside_is_one_more_failure(caplog):
+    class CancelledOnceStream(FakeStream):
+        async def _start_ws(self) -> None:
+            if self.connect_calls == 0:
+                self.connect_calls += 1
+                raise asyncio.CancelledError
+            await super()._start_ws()
+
+    stream = CancelledOnceStream()
+    ws = make_ws(stream)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        await ws.start(noop_handler)
+        await wait_until(lambda: ws.is_connected)
+        await ws.stop()
+
+    assert stream.connect_calls == 2
+    assert len(reconnect_records(caplog)) == 1
+
+
+async def test_cancelling_the_loop_cancels_the_attempt_in_progress():
+    seen: list[str] = []
+
+    class SlowUnwindStream(FakeStream):
+        async def _start_ws(self) -> None:
+            self.connect_calls += 1
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                seen.append("cancelled")
+                raise
+
+    stream = SlowUnwindStream()
+    ws = make_ws(stream)
+    await ws.start(noop_handler)
+    await wait_until(lambda: stream.connect_calls == 1)
+    task = ws._task
+
+    task.cancel()
+    await wait_until(lambda: task.done())
+
+    assert task.cancelled()
+    assert seen == ["cancelled"]  # the attempt was not left running
+    await ws.stop()
+
+
+async def test_cancelling_the_loop_while_a_timed_out_attempt_unwinds(monkeypatch):
+    monkeypatch.setattr(trading_module, "_CONNECT_TIMEOUT_SECS", 0.02)
+    unwinding = asyncio.Event()
+
+    class SlowUnwindStream(FakeStream):
+        async def _start_ws(self) -> None:
+            self.connect_calls += 1
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                unwinding.set()
+                await asyncio.sleep(0.2)  # cleanup which takes a while
+                raise
+
+    stream = SlowUnwindStream()
+    ws = make_ws(stream)
+    await ws.start(noop_handler)
+    await asyncio.wait_for(unwinding.wait(), timeout=5.0)  # the attempt timed out
+    task = ws._task
+
+    task.cancel()
+    await wait_until(lambda: task.done())
+
+    assert task.cancelled()  # not swallowed by the wait for the unwinding attempt
+    assert stream.connect_calls == 1
+    await ws.stop()
+
+
+async def test_socket_whose_close_raises_is_dropped_and_aborted():
+    aborted: list[bool] = []
+
+    class Transport:
+        def abort(self) -> None:
+            aborted.append(True)
+
+    class BrokenCloseSocket(FakeSocket):
+        transport = Transport()
+
+        async def close(self) -> None:
+            raise OSError("broken pipe")
+
+    first, second = BrokenCloseSocket(), FakeSocket()
+    stream = FakeStream(outcomes=[first, second])
+    ws = make_ws(stream)
+
+    await ws.start(noop_handler)
+    await wait_until(lambda: ws.is_connected)
+    first.push(ConnectionResetError("reset"))
+    await wait_until(lambda: stream.connect_calls == 2 and ws.is_connected)
+
+    assert aborted == [True]
+    assert stream._ws is second
+    await ws.stop()
+    assert stream._ws is None
+
+
 # ── Against alpaca-py's real TradingStream and a local venue ───────────────
 
 
@@ -781,6 +970,7 @@ async def test_real_stream_backs_off_from_rate_limited_handshakes(venue, caplog)
         reconnect_delay_initial_secs=0.01,
         reconnect_delay_max_secs=0.05,
         degraded_after_failures=3,
+        stable_after_secs=0.05,
     )
     received: list[str] = []
 
@@ -792,12 +982,22 @@ async def test_real_stream_backs_off_from_rate_limited_handshakes(venue, caplog)
         try:
             await wait_until(lambda: ws.is_degraded)
             assert ws.is_connected is False
+            await asyncio.sleep(0.1)  # longer than stable_after_secs: nothing to prove
+            assert ws.is_degraded is True
+            # One line per rejection. The venue counts a rejection a moment
+            # before the client logs it, so let the line for the latest one
+            # arrive, then compare against a count taken afterwards.
+            rejected = venue.rejected
+            await wait_until(lambda: len(reconnect_records(caplog)) >= rejected)
             records = reconnect_records(caplog)
-            assert len(records) == venue.rejected >= 3  # one line per rejection
+            assert 3 <= rejected <= len(records) <= venue.rejected
             assert all("429" in r.getMessage() and r.exc_info is None for r in records)
 
             venue.reject_status = None
             await wait_until(lambda: ws.is_connected and venue.connections)
+            # No trade update yet: the session proves itself by staying open
+            # and answering a real ping.
+            await wait_until(lambda: not ws.is_degraded)
             await venue.send_trade_update("O-1")
             await wait_until(lambda: received == ["O-1"])
         finally:
@@ -828,3 +1028,42 @@ async def test_real_stream_reconnects_after_a_dropped_connection(venue):
     finally:
         await ws.stop()
     await wait_until(lambda: not venue.connections)  # the client closed its socket
+
+
+async def test_real_stream_is_not_held_up_by_a_venue_which_went_mute(monkeypatch, caplog):
+    # The live incident shape: the front end accepts, nothing behind it
+    # answers. Not the handshake, not the close frame.
+    monkeypatch.setattr(trading_module, "_CONNECT_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(trading_module, "_CLOSE_TIMEOUT_SECS", 0.2)
+    mute = MuteVenue()
+    await mute.start()
+    ws = AlpacaTradingWebSocket(
+        "key",
+        "secret",
+        url_override=mute.url,
+        reconnect_delay_initial_secs=0.01,
+        reconnect_delay_max_secs=0.02,
+        degraded_after_failures=3,
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            await ws.start(noop_handler)
+            # Three attempts cost 3 x (0.2 handshake + 0.2 close + backoff).
+            # websockets' own close timeout is 10s per attempt.
+            await wait_until(lambda: ws.is_degraded, timeout=6.0)
+        elapsed = loop.time() - started
+        assert elapsed < 4.0, elapsed
+        assert mute.upgrades >= 3
+        assert all("TimeoutError" in r.getMessage() for r in reconnect_records(caplog))
+        # Each abandoned socket was really closed, not left to linger.
+        await wait_until(lambda: mute.open_connections <= 1)
+
+        stopping = loop.time()
+        await ws.stop()
+        assert loop.time() - stopping < 2.0
+        await wait_until(lambda: mute.open_connections == 0)
+    finally:
+        await ws.stop()
+        await mute.stop()

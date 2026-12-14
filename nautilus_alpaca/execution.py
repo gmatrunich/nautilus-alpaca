@@ -145,16 +145,23 @@ class AlpacaExecutionClient(LiveExecutionClient):
         self._ws = trading_ws
         self._config = config
         self._account_refresh_task: asyncio.Task | None = None
-        # True while this client reports itself disconnected because the
-        # order stream is degraded (and only then is the flag ours to restore).
+        # Order-stream health. ``_order_stream_flagged`` is True while this
+        # client reports itself disconnected because of the stream (and only
+        # then is the flag ours to restore).
         self._order_stream_degraded = False
+        self._order_stream_flagged = False
+        self._order_stream_grace_until = 0.0
+        self._order_stream_grace_timer: asyncio.TimerHandle | None = None
 
     # ─── Lifecycle ─────────────────────────────────────────────────────────
 
     async def _connect(self) -> None:
         await self._instrument_provider.initialize()
         await self._refresh_account_state()
-        self._order_stream_degraded = False
+        self._reset_order_stream_health()
+        self._order_stream_grace_until = (
+            self._loop.time() + self._config.trading_ws_startup_grace_secs
+        )
         await self._ws.start(
             self._on_trade_update,
             on_degraded=self._on_order_stream_degraded,
@@ -176,33 +183,57 @@ class AlpacaExecutionClient(LiveExecutionClient):
                 pass
             self._account_refresh_task = None
         await self._ws.stop()
-        self._order_stream_degraded = False
+        self._reset_order_stream_health()
         self._log.info("AlpacaExecutionClient disconnected")
 
     # ─── Order-stream health ───────────────────────────────────────────────
 
-    def _on_order_stream_degraded(self, failures: int) -> None:
-        """The order stream failed ``failures`` times in a row.
+    def _on_order_stream_degraded(self, reason: str) -> None:
+        """The order stream is down and has stayed down (once per outage).
 
         Order updates are not arriving, so stop claiming to be connected.
         REST order routing is untouched; the stream keeps retrying with
         backoff and ``_on_order_stream_recovered`` restores the flag.
-        Called once per outage.
+
+        During the start-up grace period the flag is left alone until the
+        period ends: a node waits for every client to report connected at
+        the same moment before it starts its trader, and gives up for good
+        when that wait times out. A stream which is down while the node
+        boots must not turn into a node which never trades.
         """
         self._log.error(
-            f"Order stream degraded: {failures} consecutive connection failures, "
-            "trade updates are not arriving; reporting client as disconnected",
+            f"Order stream degraded: {reason}; trade updates are not arriving",
         )
-        if self.is_connected:
-            self._order_stream_degraded = True
+        self._order_stream_degraded = True
+        remaining = self._order_stream_grace_until - self._loop.time()
+        if remaining > 0.0:
+            self._order_stream_grace_timer = self._loop.call_later(
+                remaining,
+                self._flag_order_stream_degraded,
+            )
+        else:
+            self._flag_order_stream_degraded()
+
+    def _flag_order_stream_degraded(self) -> None:
+        self._order_stream_grace_timer = None
+        if self._order_stream_degraded and self.is_connected:
+            self._order_stream_flagged = True
             self._set_connected(False)
 
     def _on_order_stream_recovered(self, failures: int) -> None:
-        """A session delivered a trade update or held, after ``failures`` failures."""
+        """A session proved itself after ``failures`` failed attempts."""
         self._log.info(f"Order stream restored after {failures} failed attempt(s)")
-        if self._order_stream_degraded:
-            self._order_stream_degraded = False
+        flagged = self._order_stream_flagged
+        self._reset_order_stream_health()
+        if flagged:
             self._set_connected(True)
+
+    def _reset_order_stream_health(self) -> None:
+        if self._order_stream_grace_timer is not None:
+            self._order_stream_grace_timer.cancel()
+            self._order_stream_grace_timer = None
+        self._order_stream_degraded = False
+        self._order_stream_flagged = False
 
     # ─── Order management ──────────────────────────────────────────────────
 

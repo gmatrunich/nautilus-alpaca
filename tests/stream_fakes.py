@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import http
 import json
+import re
 from typing import Any
 
-import websockets
+from websockets.asyncio.server import serve
 
 
 def trade_update_message(client_order_id: str = "O-1", event: str = "new") -> str:
@@ -34,11 +37,24 @@ def trade_update_message(client_order_id: str = "O-1", event: str = "new") -> st
 
 
 class FakeSocket:
-    """A socket whose ``recv()`` yields queued frames or raises queued errors."""
+    """A socket whose ``recv()`` yields queued frames or raises queued errors.
 
-    def __init__(self) -> None:
+    ``answers_pings=False`` makes it a connection which is open but silent.
+    """
+
+    def __init__(self, answers_pings: bool = True) -> None:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.answers_pings = answers_pings
+        self.pings = 0
         self.closed = False
+
+    async def ping(self) -> asyncio.Future[float]:
+        """Like websockets: returns the future which completes on the pong."""
+        self.pings += 1
+        pong: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        if self.answers_pings:
+            pong.set_result(0.0)
+        return pong
 
     def push(self, item: Any) -> None:
         self._queue.put_nowait(item)
@@ -90,11 +106,6 @@ class FakeStream:
         if msg.get("stream") == "trade_updates" and self.handler is not None:
             await self.handler(msg["data"])
 
-    async def close(self) -> None:
-        if self._ws is not None:
-            await self._ws.close()
-            self._ws = None
-
 
 class FakeVenue:
     """A local WebSocket server speaking Alpaca's trading-stream handshake."""
@@ -114,7 +125,7 @@ class FakeVenue:
 
     async def start(self) -> None:
         # Port 0 on the first start; the same port again after an "outage".
-        self._server = await websockets.serve(
+        self._server = await serve(
             self._serve,
             "127.0.0.1",
             self.port or 0,
@@ -167,6 +178,62 @@ class FakeVenue:
         finally:
             if connection in self.connections:
                 self.connections.remove(connection)
+
+
+class MuteVenue:
+    """Completes the WebSocket upgrade and then never says another word.
+
+    No authentication reply, no pongs, no answer to a close frame: what a
+    venue looks like when its front end is up and everything behind it is
+    not. Written on raw sockets because a websockets server cannot be made
+    to ignore close frames.
+    """
+
+    _GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self) -> None:
+        self.port: int | None = None
+        self.upgrades = 0
+        self.open_connections = 0
+        self._server: asyncio.AbstractServer | None = None
+
+    @property
+    def url(self) -> str:
+        return f"ws://127.0.0.1:{self.port}"
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            match = re.search(rb"sec-websocket-key:\s*(\S+)", request, re.IGNORECASE)
+            assert match is not None
+            accept = base64.b64encode(hashlib.sha1(match.group(1) + self._GUID).digest())
+            writer.write(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n",
+            )
+            await writer.drain()
+            self.upgrades += 1
+            self.open_connections += 1
+            try:
+                while await reader.read(65536):
+                    pass  # swallow everything, answer nothing
+            finally:
+                self.open_connections -= 1
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
 
 
 async def wait_until(predicate: Any, timeout: float = 5.0, interval: float = 0.005) -> None:

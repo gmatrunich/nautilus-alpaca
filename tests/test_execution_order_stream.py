@@ -31,7 +31,11 @@ class StubProvider(AlpacaInstrumentProvider):
         return None
 
 
-def make_client(stream: FakeStream, **ws_kwargs) -> AlpacaExecutionClient:
+def make_client(
+    stream: FakeStream,
+    startup_grace_secs: float = 0.0,
+    **ws_kwargs,
+) -> AlpacaExecutionClient:
     ws_kwargs.setdefault("reconnect_delay_initial_secs", 0.001)
     ws_kwargs.setdefault("reconnect_delay_max_secs", 0.004)
     ws_kwargs.setdefault("stable_after_secs", 0.0)
@@ -47,7 +51,11 @@ def make_client(stream: FakeStream, **ws_kwargs) -> AlpacaExecutionClient:
         cache=Cache(),
         clock=clock,
         instrument_provider=StubProvider(client=http),
-        config=AlpacaExecClientConfig(api_key="key", api_secret="secret"),
+        config=AlpacaExecClientConfig(
+            api_key="key",
+            api_secret="secret",
+            trading_ws_startup_grace_secs=startup_grace_secs,
+        ),
     )
 
 
@@ -221,3 +229,83 @@ def test_default_reconnect_settings():
     assert config.trading_ws_reconnect_delay_initial_secs == 1.0
     assert config.trading_ws_reconnect_delay_max_secs == 30.0
     assert config.trading_ws_degraded_after_failures == 5
+    assert config.trading_ws_startup_grace_secs == 90.0
+
+
+async def test_stream_down_at_startup_does_not_flag_the_client_during_grace():
+    # A node only starts its trader once every client is connected at the
+    # same moment; an order stream which is down at boot must not veto that.
+    stream = FakeStream(default=OSError("connection refused"))
+    client = make_client(stream, startup_grace_secs=0.3, degraded_after_failures=2)
+    loop = asyncio.get_running_loop()
+
+    client.connect()
+    connected_at = loop.time()
+    await wait_until(lambda: client._ws.is_degraded)
+    assert loop.time() - connected_at < 0.2
+    assert client.is_connected is True  # logged, not yet flagged
+
+    await asyncio.sleep(connected_at + 0.2 - loop.time())
+    assert client.is_connected is True
+
+    await wait_until(lambda: not client.is_connected, timeout=2.0)
+    assert loop.time() - connected_at >= 0.3 - 0.005
+
+    client.disconnect()
+    await wait_until(lambda: client._ws._task is None)
+
+
+async def test_stream_which_recovers_during_grace_never_flags_the_client(gate):
+    class DownAtBootStream(FakeStream):
+        async def _start_ws(self) -> None:
+            if not gate.is_set():
+                self.connect_calls += 1
+                raise OSError("connection refused")
+            await super()._start_ws()
+
+    stream = DownAtBootStream()
+    client = make_client(stream, startup_grace_secs=0.2, degraded_after_failures=2)
+    flips: list[bool] = []
+
+    client.connect()
+    await wait_until(lambda: client.is_connected)
+    original = client._set_connected
+    client._set_connected = lambda value=True: (flips.append(value), original(value))
+    await wait_until(lambda: client._ws.is_degraded)
+
+    gate.set()
+    await wait_until(lambda: client._ws.is_connected and not client._ws.is_degraded)
+    await asyncio.sleep(0.3)  # well past the end of the grace period
+
+    assert flips == []
+    assert client.is_connected is True
+
+    client.disconnect()
+    await wait_until(lambda: client._ws._task is None)
+
+
+async def test_disconnect_during_grace_cancels_the_pending_flag():
+    stream = FakeStream(default=OSError("connection refused"))
+    client = make_client(stream, startup_grace_secs=0.3, degraded_after_failures=2)
+    loop = asyncio.get_running_loop()
+
+    client.connect()
+    first_connect = loop.time()
+    await wait_until(lambda: client.is_connected and client._ws.is_degraded)
+    client.disconnect()
+    await wait_until(lambda: not client.is_connected and client._ws._task is None)
+
+    await asyncio.sleep(first_connect + 0.2 - loop.time())
+    client.connect()  # a fresh connection gets a fresh grace period
+    second_connect = loop.time()
+    await wait_until(lambda: client.is_connected and client._ws.is_degraded)
+
+    # The first period has ended, the second has not: nothing is flagged yet.
+    await asyncio.sleep(first_connect + 0.4 - loop.time())
+    assert client.is_connected is True
+
+    await wait_until(lambda: not client.is_connected, timeout=2.0)
+    assert loop.time() - second_connect >= 0.3 - 0.005
+
+    client.disconnect()
+    await wait_until(lambda: client._ws._task is None)

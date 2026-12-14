@@ -66,4 +66,10 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    # tests/conftest.py runs every test on asyncio and on uvloop through the
+    # event_loop_policy fixture. Newer pytest-asyncio wants a hook instead,
+    # which the oldest supported release (0.24) does not have.
+    "ignore:Overriding the \"event_loop_policy\" fixture is deprecated:pytest.PytestDeprecationWarning",
+]
 testpaths = ["tests"]

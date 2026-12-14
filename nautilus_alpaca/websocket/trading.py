@@ -14,7 +14,7 @@ told the stream is degraded until a session proves itself again.
 
 Only the stream's connection primitives are reused (``_start_ws()`` for
 connect + authenticate + listen, ``_dispatch()`` for parsing and handler
-dispatch, ``close()``), so the handshake and message parsing stay alpaca-py's.
+dispatch), so the handshake and message parsing stay alpaca-py's.
 """
 from __future__ import annotations
 
@@ -35,9 +35,9 @@ log = logging.getLogger(__name__)
 
 
 TradeUpdateHandler = Callable[[TradeUpdate], Awaitable[None]]
-# Called once per outage, when the stream becomes degraded, with the number
-# of consecutive failures so far.
-DegradedCallback = Callable[[int], None]
+# Called once per outage, when the stream becomes degraded, with the reason
+# in words ("5 consecutive connection failures").
+DegradedCallback = Callable[[str], None]
 # Called when a session proves itself after at least one failure, with the
 # number of failures which preceded it.
 RecoveredCallback = Callable[[int], None]
@@ -48,13 +48,16 @@ RecoveredCallback = Callable[[int], None]
 _CONNECT_TIMEOUT_SECS = 20.0
 # Upper bound for closing a socket. A venue which stopped answering never
 # completes the closing handshake; past this the transport is aborted.
+# Shorter than _STOP_TIMEOUT_SECS, so stop() never has to cancel a loop which
+# is only waiting for such a venue.
 _CLOSE_TIMEOUT_SECS = 3.0
 # How long stop() waits for the run loop to wind down before cancelling it.
 _STOP_TIMEOUT_SECS = 5.0
 
 # The alpaca-py internals this module drives. Checked at construction so an
 # incompatible alpaca-py fails loudly at start-up, not in a background task.
-_REQUIRED_STREAM_API = ("_start_ws", "_dispatch", "close", "subscribe_trade_updates")
+_REQUIRED_STREAM_METHODS = ("_start_ws", "_dispatch", "subscribe_trade_updates")
+_REQUIRED_STREAM_ATTRIBUTES = ("_ws",)
 
 
 class _StopRequested(Exception):
@@ -76,11 +79,11 @@ class AlpacaTradingWebSocket:
     degraded_after_failures : int, default 5
         Consecutive failures after which the stream is reported degraded.
     stable_after_secs : float, default 30.0
-        A session proves itself by delivering a trade update or by staying
-        open this long. Only then are the failure count and the degraded
-        state cleared, so a venue which accepts connections and drops them
-        at once is neither hammered at the initial delay nor reported as
-        recovered on every attempt.
+        A session proves itself by delivering a trade update, or by staying
+        open this long and then answering a ping. Only then are the failure
+        count and the degraded state cleared, so a venue which accepts
+        connections and drops them at once (or accepts them and goes silent)
+        is neither hammered at the initial delay nor reported as recovered.
 
     """
 
@@ -116,8 +119,11 @@ class AlpacaTradingWebSocket:
         )
         missing = [
             name
-            for name in _REQUIRED_STREAM_API
+            for name in _REQUIRED_STREAM_METHODS
             if not callable(getattr(self._stream, name, None))
+        ]
+        missing += [
+            name for name in _REQUIRED_STREAM_ATTRIBUTES if not hasattr(self._stream, name)
         ]
         if missing:
             raise RuntimeError(
@@ -226,7 +232,6 @@ class AlpacaTradingWebSocket:
         return ceiling * random.uniform(0.5, 1.0)
 
     async def _run(self, stop_event: asyncio.Event) -> None:
-        loop = asyncio.get_running_loop()
         stop_waiter = asyncio.ensure_future(stop_event.wait())
         try:
             while not stop_event.is_set():
@@ -243,11 +248,12 @@ class AlpacaTradingWebSocket:
                 else:
                     self._connected = True
                     self._session_proven = False
-                    proof_timer = loop.call_later(self._stable_after, self._mark_proven)
+                    prover = asyncio.ensure_future(self._prove_when_stable(self._stream._ws))
+                    prover.add_done_callback(_consume_outcome)
                     try:
                         ended_by = await self._consume(stop_waiter)
                     finally:
-                        proof_timer.cancel()
+                        prover.cancel()
                         self._connected = False
                     if ended_by is None:
                         return  # stop requested
@@ -266,7 +272,7 @@ class AlpacaTradingWebSocket:
                     _describe(error),
                 )
                 if self._failures >= self._degraded_after:
-                    self._mark_degraded()
+                    self._mark_degraded(f"{self._failures} consecutive connection failures")
                 # Close whatever is left of the socket before waiting, so a
                 # half-open session does not hold the account's single
                 # trading-stream slot (the venue answers that with HTTP 429).
@@ -302,10 +308,30 @@ class AlpacaTradingWebSocket:
                 if msg.get("stream") == "trade_updates":
                     self._mark_proven()
                 await self._stream._dispatch(msg)
+            except asyncio.CancelledError:
+                if _cancel_requested():
+                    raise
+                # Raised from inside the handler (an awaited future someone
+                # else cancelled), not a request to end this loop.
+                log.exception("trading stream handler was cancelled from inside")
             except Exception:  # noqa: BLE001
                 # A message we could not parse or a handler which raised says
                 # nothing about the connection: report it and keep the socket.
                 log.exception("error handling trading stream message")
+
+    async def _prove_when_stable(self, ws: Any) -> None:
+        """Prove a session which has stayed open for ``stable_after_secs``.
+
+        Age alone proves little: a venue can accept a connection and then
+        answer nothing. So the session must also answer a ping. If it never
+        does, it stays unproven until websockets' keepalive ends it.
+        """
+        await asyncio.sleep(self._stable_after)
+        ping = getattr(ws, "ping", None)
+        if ping is not None:
+            pong_waiter = await ping()
+            await pong_waiter
+        self._mark_proven()
 
     async def _race_stop(
         self,
@@ -332,6 +358,11 @@ class AlpacaTradingWebSocket:
             task.cancel()
             raise
         if task.done():
+            if task.cancelled():
+                # Not by us and not with us (that raises above): cancelled
+                # from inside alpaca-py or websockets. A failed attempt, not
+                # the end of the loop.
+                raise ConnectionError("attempt was cancelled from inside")
             return task.result()
         task.cancel()
         # Let it unwind. asyncio.wait() does not raise the task's outcome, so
@@ -339,30 +370,32 @@ class AlpacaTradingWebSocket:
         await asyncio.wait({task})
         if stop_waiter.done():
             raise _StopRequested
-        raise TimeoutError(f"no response within {timeout:.0f}s")
+        raise TimeoutError(f"no response within {timeout:g}s")
 
     async def _close_socket(self) -> None:
         """Close the stream's socket, within ``_CLOSE_TIMEOUT_SECS``.
 
         Never leaves a socket behind: if the closing handshake does not
-        finish (or close() fails, or we are cancelled) the transport is
-        aborted, and the stream never keeps a reference to a dead socket.
+        finish in time (or close() fails, or we are cancelled) the transport
+        is aborted.
         """
         ws: Any = self._stream._ws
         if ws is None:
             return
-        closed = False
+        # Detach first. The stream must never see a dead socket, and a close
+        # which lingers must not be able to clear the next connection (which
+        # alpaca-py's own close() would do when it eventually returns).
+        self._stream._ws = None
+        # A task of its own, waited on but never awaited: the legacy
+        # websockets client alpaca-py 0.43.x uses swallows cancellation
+        # inside close(), so wait_for() around it would not time out.
+        closer = asyncio.ensure_future(ws.close())
+        closer.add_done_callback(_consume_outcome)
         try:
-            await asyncio.wait_for(self._stream.close(), timeout=_CLOSE_TIMEOUT_SECS)
-            closed = True
-        except TimeoutError:
-            log.debug("close() did not finish in %.0fs", _CLOSE_TIMEOUT_SECS)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("close() raised: %s", _describe(exc))
+            await asyncio.wait({closer}, timeout=_CLOSE_TIMEOUT_SECS)
         finally:
-            # alpaca-py 0.43.x leaves the socket in place when close() fails.
-            self._stream._ws = None
-            if not closed:
+            if not closer.done() or closer.cancelled() or closer.exception() is not None:
+                closer.cancel()
                 transport = getattr(ws, "transport", None)
                 if transport is not None:
                     with contextlib.suppress(Exception):
@@ -387,18 +420,18 @@ class AlpacaTradingWebSocket:
         log.info("trading stream restored after %d failed attempt(s)", failures)
         self._notify(self._on_recovered, failures)
 
-    def _mark_degraded(self) -> None:
+    def _mark_degraded(self, reason: str) -> None:
         if self._degraded:
             return
         self._degraded = True
-        log.info("trading stream degraded after %d consecutive failures", self._failures)
-        self._notify(self._on_degraded, self._failures)
+        log.info("trading stream degraded: %s", reason)
+        self._notify(self._on_degraded, reason)
 
-    def _notify(self, callback: Callable[[int], None] | None, failures: int) -> None:
+    def _notify(self, callback: Callable[[Any], None] | None, arg: Any) -> None:
         if callback is None or self._stopping:
             return
         try:
-            callback(failures)
+            callback(arg)
         except Exception:  # noqa: BLE001
             log.exception("trading stream state callback raised")
 
@@ -408,17 +441,22 @@ class AlpacaTradingWebSocket:
         Nothing reconnects after that, so the owner must not keep believing
         the stream is healthy.
         """
+        exc = None if task.cancelled() else task.exception()  # always retrieved
         if self._stopping or task is not self._task:
             return
         self._connected = False
         if task.cancelled():
             reason = "cancelled"
         else:
-            exc = task.exception()
             reason = _describe(exc) if exc is not None else "returned"
         log.error("trading stream loop ended unexpectedly (%s); not reconnecting", reason)
-        self._failures = max(self._failures, self._degraded_after)
-        self._mark_degraded()
+        self._mark_degraded(f"connection loop ended unexpectedly ({reason})")
+
+
+def _cancel_requested() -> bool:
+    """Whether the current task itself was asked to cancel."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def _consume_outcome(task: asyncio.Future[Any]) -> None:

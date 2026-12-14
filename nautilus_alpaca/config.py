@@ -118,7 +118,12 @@ class AlpacaExecClientConfig(LiveExecClientConfig):
     trading_ws_degraded_after_failures : int, default 5
         Consecutive order-stream failures after which the client reports
         itself disconnected (``is_connected`` False) until a session delivers
-        a trade update or stays open for 30 seconds.
+        a trade update, or stays open for 30 seconds and answers a ping.
+    trading_ws_startup_grace_secs : float, default 90.0
+        For this long after ``connect()`` a degraded order stream is logged
+        but does not yet set ``is_connected`` to False, so it cannot fail the
+        node's start-up wait for connected clients. Keep it at or above the
+        node's ``timeout_connection`` (60 seconds by default).
     """
 
     api_key: str | None = None
@@ -133,3 +138,4 @@ class AlpacaExecClientConfig(LiveExecClientConfig):
     trading_ws_reconnect_delay_initial_secs: float = 1.0
     trading_ws_reconnect_delay_max_secs: float = 30.0
     trading_ws_degraded_after_failures: int = 5
+    trading_ws_startup_grace_secs: float = 90.0
