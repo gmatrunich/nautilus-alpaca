@@ -145,13 +145,21 @@ class AlpacaExecutionClient(LiveExecutionClient):
         self._ws = trading_ws
         self._config = config
         self._account_refresh_task: asyncio.Task | None = None
+        # True while this client reports itself disconnected because the
+        # order stream is degraded (and only then is the flag ours to restore).
+        self._order_stream_degraded = False
 
     # ─── Lifecycle ─────────────────────────────────────────────────────────
 
     async def _connect(self) -> None:
         await self._instrument_provider.initialize()
         await self._refresh_account_state()
-        await self._ws.start(self._on_trade_update)
+        self._order_stream_degraded = False
+        await self._ws.start(
+            self._on_trade_update,
+            on_degraded=self._on_order_stream_degraded,
+            on_recovered=self._on_order_stream_recovered,
+        )
         if self._config.account_refresh_interval_secs > 0.0:
             self._account_refresh_task = asyncio.create_task(
                 self._account_refresh_loop(),
@@ -168,7 +176,31 @@ class AlpacaExecutionClient(LiveExecutionClient):
                 pass
             self._account_refresh_task = None
         await self._ws.stop()
+        self._order_stream_degraded = False
         self._log.info("AlpacaExecutionClient disconnected")
+
+    # ─── Order-stream health ───────────────────────────────────────────────
+
+    def _on_order_stream_degraded(self, failures: int) -> None:
+        """The order stream failed ``failures`` times in a row.
+
+        Order updates are not arriving, so stop claiming to be connected.
+        REST order routing is untouched; the stream keeps retrying with
+        backoff and ``_on_order_stream_recovered`` restores the flag.
+        """
+        self._log.error(
+            f"Order stream degraded: {failures} consecutive connection failures, "
+            "trade updates are not arriving; reporting client as disconnected",
+        )
+        if self.is_connected:
+            self._order_stream_degraded = True
+            self._set_connected(False)
+
+    def _on_order_stream_recovered(self, failures: int) -> None:
+        self._log.info(f"Order stream reconnected after {failures} failed attempt(s)")
+        if self._order_stream_degraded:
+            self._order_stream_degraded = False
+            self._set_connected(True)
 
     # ─── Order management ──────────────────────────────────────────────────
 

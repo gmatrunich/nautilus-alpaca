@@ -35,12 +35,39 @@ Extends `nautilus_trader.live.config.LiveDataClientConfig`.
 
 Extends `nautilus_trader.live.config.LiveExecClientConfig`.
 
-| Field                     | Default | Notes                                            |
-| ------------------------- | ------- | ------------------------------------------------ |
-| `api_key`, `api_secret`   | `None`  | Same env resolution as data config.              |
-| `paper`                   | `True`  | Paper vs live trading.                           |
-| `trading_url_override`    | `None`  | Override REST trading URL.                       |
-| `trading_ws_url_override` | `None`  | Override `TradingStream` WebSocket URL.          |
+| Field                                     | Default | Notes                                                              |
+| ----------------------------------------- | ------- | ------------------------------------------------------------------ |
+| `api_key`, `api_secret`                   | `None`  | Same env resolution as data config.                                |
+| `paper`                                   | `True`  | Paper vs live trading.                                             |
+| `trading_url_override`                    | `None`  | Override REST trading URL.                                         |
+| `trading_ws_url_override`                 | `None`  | Override `TradingStream` WebSocket URL.                            |
+| `trading_ws_reconnect_delay_initial_secs` | `1.0`   | Order-stream reconnect backoff after the first failure.            |
+| `trading_ws_reconnect_delay_max_secs`     | `60.0`  | Cap for the order-stream reconnect backoff.                        |
+| `trading_ws_degraded_after_failures`      | `5`     | Consecutive failures after which the client reports disconnected.  |
+
+### Order-stream reconnects
+
+The adapter runs the order-stream (`TradingStream`) connection loop itself:
+
+- Every failure (refused or timed-out connection, rejected handshake such as
+  HTTP 429, failed authentication, dropped session) is followed by a wait
+  before the next attempt. The wait doubles from
+  `trading_ws_reconnect_delay_initial_secs` up to
+  `trading_ws_reconnect_delay_max_secs`, with jitter between half and all of
+  that value.
+- A session which delivered a trade update, or stayed up for 30 seconds,
+  resets the backoff. A connection the venue accepts and drops straight away
+  does not.
+- Each failure logs one `WARNING` line without a traceback, from the
+  `nautilus_alpaca.websocket.trading` logger:
+  `trading stream websocket error, restarting connection in 4.0s (consecutive failures: 3): OSError: ...`
+- After `trading_ws_degraded_after_failures` failures in a row the execution
+  client logs an error and sets `is_connected` to `False`. The stream keeps
+  retrying; the first successful connection sets it back to `True`. REST
+  order routing is not affected by the flag.
+
+Trade updates emitted by the venue while the stream was down are not
+replayed; Nautilus's own order reconciliation covers that gap.
 
 ## InstrumentProvider filters
 
