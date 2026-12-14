@@ -123,7 +123,8 @@ class AlpacaExecClientConfig(LiveExecClientConfig):
         For this long after ``connect()`` a degraded order stream is logged
         but does not yet set ``is_connected`` to False, so it cannot fail the
         node's start-up wait for connected clients. Keep it at or above the
-        node's ``timeout_connection`` (60 seconds by default).
+        node's ``timeout_connection`` (60 seconds by default). Zero (or less)
+        flags degradation at once.
     """
 
     api_key: str | None = None

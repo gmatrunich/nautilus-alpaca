@@ -44,6 +44,8 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    # tests/stream_fakes.py serves a local venue with websockets.asyncio.
+    "websockets>=13",
     "ruff>=0.6",
     "mypy>=1.10",
 ]

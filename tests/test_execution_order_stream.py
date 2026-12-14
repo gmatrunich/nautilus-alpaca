@@ -26,6 +26,18 @@ class StubHttpClient:
         raise ConnectionError("no venue in tests")
 
 
+class RecordingClient(AlpacaExecutionClient):
+    """Keeps the order-stream health lines the client logs."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.health_lines: list[tuple[str, str]] = []
+
+    def _log_order_stream(self, message: str, error: bool = False) -> None:
+        self.health_lines.append(("ERROR" if error else "INFO", message))
+        super()._log_order_stream(message, error=error)
+
+
 class StubProvider(AlpacaInstrumentProvider):
     async def initialize(self, reload: bool = False) -> None:
         return None
@@ -35,7 +47,7 @@ def make_client(
     stream: FakeStream,
     startup_grace_secs: float = 0.0,
     **ws_kwargs,
-) -> AlpacaExecutionClient:
+) -> RecordingClient:
     ws_kwargs.setdefault("reconnect_delay_initial_secs", 0.001)
     ws_kwargs.setdefault("reconnect_delay_max_secs", 0.004)
     ws_kwargs.setdefault("stable_after_secs", 0.0)
@@ -43,7 +55,7 @@ def make_client(
     ws._stream = stream
     clock = LiveClock()
     http = StubHttpClient()
-    return AlpacaExecutionClient(
+    return RecordingClient(
         loop=asyncio.get_running_loop(),
         http_client=http,
         trading_ws=ws,
@@ -182,10 +194,21 @@ async def test_venue_which_accepts_and_drops_flips_the_client_once():
 
     assert flips == [False]  # one transition, not one per attempt
     assert client.is_connected is False
+    # ...and one error line for the whole outage: the line alerting matches.
+    assert client.health_lines == [
+        (
+            "ERROR",
+            "Order stream degraded: 3 consecutive connection failures; "
+            "trade updates are not arriving",
+        ),
+    ]
 
     stream.sockets[-1].push(trade_update_message_for_client())
     await wait_until(lambda: client.is_connected)
     assert flips == [False, True]
+    assert client.health_lines[1:] == [
+        ("INFO", "Order stream restored after 9 failed attempt(s)"),
+    ]
 
     client.disconnect()
     await wait_until(lambda: client._ws._task is None)
@@ -306,6 +329,27 @@ async def test_disconnect_during_grace_cancels_the_pending_flag():
 
     await wait_until(lambda: not client.is_connected, timeout=2.0)
     assert loop.time() - second_connect >= 0.3 - 0.005
+
+    client.disconnect()
+    await wait_until(lambda: client._ws._task is None)
+
+
+async def test_second_connect_does_not_lose_the_flag(gate):
+    stream = OutageStream(gate)
+    client = make_client(stream, degraded_after_failures=2)
+
+    client.connect()
+    await wait_until(lambda: client.is_connected and client._ws.is_connected)
+    stream.sockets[0].push(ConnectionResetError("connection reset by peer"))
+    await wait_until(lambda: not client.is_connected)
+
+    # connect() on a client whose stream is already running fails inside
+    # ws.start(); it must not forget that the False is ours to undo.
+    with pytest.raises(RuntimeError, match="already started"):
+        await client._connect()
+
+    gate.set()
+    await wait_until(lambda: client.is_connected)
 
     client.disconnect()
     await wait_until(lambda: client._ws._task is None)

@@ -70,10 +70,12 @@ The adapter runs the order-stream (`TradingStream`) connection loop itself:
   client logs one `Order stream degraded` error and sets `is_connected` to
   `False`. With the defaults that is 7.5 to 15 seconds of backoff plus the
   time the five attempts themselves take: almost none when the venue refuses
-  connections, up to 23 seconds each when it does not answer. The stream
-  keeps retrying; the first session which proves itself sets `is_connected`
-  back to `True` and logs `Order stream restored`. The error is logged once
-  per outage, however many attempts the outage takes.
+  connections, up to 23 seconds each when it does not answer the handshake.
+  (A venue which completes the handshake and then goes silent is much
+  slower to show up, see below.) The stream keeps retrying; the first
+  session which proves itself sets `is_connected` back to `True` and logs
+  `Order stream restored`. The error is logged once per outage, however many
+  attempts the outage takes.
 - `is_connected` only reports this state. Nautilus reads it when a node
   starts and stops; REST order routing does not depend on it. It is `True`
   from `connect()` on, before the stream has made its first connection.
@@ -87,11 +89,12 @@ The adapter runs the order-stream (`TradingStream`) connection loop itself:
 
 What an outage looks like in the log, with the default 30 second cap:
 
-| How the venue fails                              | `websocket error, restarting` lines per hour |
-| ------------------------------------------------ | -------------------------------------------- |
-| Refuses or rejects connections (HTTP 429, auth)  | 120 to 240                                   |
-| Does not answer the handshake                    | 68 to 95                                     |
-| Accepts connections which die later or go silent | fewer, down to about 20                      |
+| How the venue fails                                   | `websocket error, restarting` lines per hour |
+| ----------------------------------------------------- | -------------------------------------------- |
+| Refuses or rejects connections (HTTP 429, auth)       | 120 to 240                                   |
+| Does not answer the TCP, TLS or WebSocket handshake   | 90 to 144 (websockets gives up after 10 s)   |
+| Completes the WebSocket handshake, never authenticates | 68 to 95                                     |
+| Accepts sessions which die later or go silent         | fewer, down to about 16                      |
 
 alpaca-py's own loop logged several hundred an hour. A log probe which
 alerts on the number of these lines therefore fires later than it used to,
@@ -100,8 +103,11 @@ further. `Order stream degraded` is the direct signal to alert on.
 
 A session the venue accepts and then leaves completely silent is only ended
 by the websocket keepalive alpaca-py configures (a ping every 10 seconds,
-180 seconds to answer). The adapter does not shorten that; it only refuses
-to count such a session as a recovery.
+180 seconds to answer), about 200 seconds after it opened. The adapter does
+not shorten that; it only refuses to count such a session as a recovery. So
+in this one failure mode a stream which was healthy before takes five such
+sessions, about 17 minutes, to be reported as degraded, and `is_connected`
+stays `True` until then.
 
 Trade updates emitted by the venue while the stream was down are not
 replayed. Nautilus's order reconciliation covers that gap only if the

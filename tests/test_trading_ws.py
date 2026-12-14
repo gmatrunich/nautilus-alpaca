@@ -58,6 +58,13 @@ def failures_reason(failures: int) -> str:
     return f"{failures} consecutive connection failures"
 
 
+async def test_suite_runs_on_the_loop_it_claims(request):
+    # tests/conftest.py parametrises the loop; make sure that still takes.
+    loop_type = type(asyncio.get_running_loop())
+    uses_uvloop = loop_type.__module__.startswith("uvloop")
+    assert uses_uvloop == ("uvloop" in request.node.name), loop_type
+
+
 # ── Backoff ────────────────────────────────────────────────────────────────
 
 
@@ -873,6 +880,41 @@ async def test_cancelling_the_loop_while_a_timed_out_attempt_unwinds(monkeypatch
 
     assert task.cancelled()  # not swallowed by the wait for the unwinding attempt
     assert stream.connect_calls == 1
+    await ws.stop()
+
+
+async def test_close_which_swallows_cancellation_is_still_bounded(monkeypatch):
+    # What the legacy websockets client (alpaca-py 0.43.x) does: close()
+    # swallows the CancelledError and keeps waiting for the peer, so a
+    # wait_for() around it never times out.
+    monkeypatch.setattr(trading_module, "_CLOSE_TIMEOUT_SECS", 0.05)
+    aborted = asyncio.Event()
+
+    class Transport:
+        def abort(self) -> None:
+            aborted.set()
+
+    class LegacyLikeSocket(FakeSocket):
+        transport = Transport()
+
+        async def close(self) -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                pass
+            await aborted.wait()  # only the abort ends it, as connection_lost does
+
+    first, second = LegacyLikeSocket(), FakeSocket()
+    stream = FakeStream(outcomes=[first, second])
+    ws = make_ws(stream)
+
+    await ws.start(noop_handler)
+    await wait_until(lambda: ws.is_connected)
+    first.push(ConnectionResetError("reset"))
+    await wait_until(lambda: stream.connect_calls == 2 and ws.is_connected, timeout=2.0)
+
+    assert aborted.is_set()
+    assert stream._ws is second
     await ws.stop()
 
 

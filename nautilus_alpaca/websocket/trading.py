@@ -48,8 +48,8 @@ RecoveredCallback = Callable[[int], None]
 _CONNECT_TIMEOUT_SECS = 20.0
 # Upper bound for closing a socket. A venue which stopped answering never
 # completes the closing handshake; past this the transport is aborted.
-# Shorter than _STOP_TIMEOUT_SECS, so stop() never has to cancel a loop which
-# is only waiting for such a venue.
+# Shorter than _STOP_TIMEOUT_SECS, so stop() does not have to cancel a loop
+# which is only waiting for such a close.
 _CLOSE_TIMEOUT_SECS = 3.0
 # How long stop() waits for the run loop to wind down before cancelling it.
 _STOP_TIMEOUT_SECS = 5.0
@@ -404,7 +404,7 @@ class AlpacaTradingWebSocket:
     # ── State reporting ────────────────────────────────────────────────────
 
     def _mark_proven(self) -> None:
-        """The open session delivered a trade update or stayed up long enough.
+        """The open session delivered a trade update, or stayed up and answered a ping.
 
         Clears the failure count and the degraded state. A handshake alone
         does not: a venue which accepts and drops connections would otherwise
